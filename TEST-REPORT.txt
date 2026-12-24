@@ -1,0 +1,54 @@
+POLY-X V5 — automated test report
+JavaScript syntax:
+PASS app.js
+PASS chart.js
+PASS core.js
+PASS draw.js
+PASS feeds.js
+PASS research.js
+PASS sw.js
+
+   planted edge → AI net/window 15.93 vs baseline -40.42 trades 418 t3s3h30:lin
+✔ candle aggregation: OHLC, buckets, gaps stay empty (2.487375ms)
+✔ tick insert: out of order sorts, replayed snapshot does not duplicate (0.463199ms)
+✔ Hull MA matches an independent direct computation (8.650455ms)
+✔ Hull lag on a straight line equals the analytic value (1.156996ms)
+✔ other indicators (0.62819ms)
+✔ book, depth fills and fees (0.76432ms)
+✔ window and slug math (0.221315ms)
+✔ entry pays the later ask, exit receives the later bid, fees both ways (2.165663ms)
+✔ thin book gives no fill; lost data voids and records worst case (1.047425ms)
+✔ predictions are recorded before the outcome, and training precedes validation (220.854221ms)
+✔ no real edge: never leaves NO TRADE (9859.839065ms)
+✔ planted lag edge: model learns it, freezes, then trades unseen windows (9731.63785ms)
+✔ whole-minute real OHLC preserved, no artificial short candles (2.294042ms)
+✔ market endpoint fallback uses exact slug and official strike only (2.028412ms)
+✔ learns from Coinbase and executable contract quotes without official strike (40.098883ms)
+✔ invalid stale data cannot open or resolve as successful paper trades (0.930243ms)
+✔ candidate remains frozen and final evaluation cannot use validation block (1.103707ms)
+ℹ tests 17
+ℹ suites 0
+ℹ pass 17
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 20011.548715
+
+V5 market lookup regression rerun after metadata fallback:
+✔ whole-minute real OHLC preserved, no artificial short candles (2.137772ms)
+✔ market endpoint fallback uses exact slug and official strike only (4.943673ms)
+✔ learns from Coinbase and executable contract quotes without official strike (45.514658ms)
+✔ invalid stale data cannot open or resolve as successful paper trades (1.091579ms)
+✔ candidate remains frozen and final evaluation cannot use validation block (1.329217ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 209.166007
+
+Browser integration: BLOCKED before launch. Chromium executable /usr/lib/chromium/chromium was unavailable. No browser checks or live endpoint checks are claimed.
+The profits in the synthetic fixture are generated test data, not live or historical market results.

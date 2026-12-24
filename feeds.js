@@ -26,19 +26,31 @@ class Sock{
 
 const arr=x=>typeof x==='string'?JSON.parse(x):x;
 async function lookupMarket(minutes,start){
-  const slug=C.slug(minutes,start),r=await fetch(URLS.gamma+slug,{cache:'no-store'});
-  if(!r.ok)throw Error('market lookup HTTP '+r.status);
-  const m=(await r.json())[0];if(!m)throw Error('market '+slug+' not found');
+  const slug=C.slug(minutes,start),base='https://gamma-api.polymarket.com';
+  let m=null,event=null,lastError='not listed';
+  for(const path of ['/markets?slug='+slug,'/markets/slug/'+slug,'/events/slug/'+slug]){
+    try{const r=await fetch(base+path,{cache:'no-store',signal:typeof AbortSignal.timeout==='function'?AbortSignal.timeout(8000):undefined});
+      if(!r.ok){lastError='HTTP '+r.status;continue;}
+      const data=await r.json();
+      if(path.startsWith('/events/')){event=data;m=(data.markets||[]).find(x=>x.slug===slug)||null;}
+      else m=(Array.isArray(data)?data:[data]).find(x=>x&&x.slug===slug)||null;
+      if(m)break;
+    }catch(e){lastError=e.message;}
+  }
+  if(!m)throw Error(minutes+'m market unavailable ('+lastError+')');
+  if(m.closed===true&&start+minutes*60000>Date.now())throw Error(minutes+'m market already closed');
   const ids=arr(m.clobTokenIds),names=arr(m.outcomes).map(s=>s.toUpperCase());
   const up=ids[names.indexOf('UP')],down=ids[names.indexOf('DOWN')];
   if(!up||!down)throw Error('UP/DOWN outcomes missing for '+slug);
-  const meta=m.events&&m.events[0]&&m.events[0].eventMetadata;
+  const meta=m.eventMetadata||(m.events&&m.events[0]&&m.events[0].eventMetadata)||(event&&event.eventMetadata);
+  let published=[m.priceToBeat,meta&&meta.priceToBeat].map(Number).find(v=>Number.isFinite(v)&&v>0);
+  if(published==null&&!event){try{const r=await fetch(base+'/events/slug/'+slug,{cache:'no-store',signal:typeof AbortSignal.timeout==='function'?AbortSignal.timeout(5000):undefined});if(r.ok){const e=await r.json();if(e.slug===slug||(e.markets||[]).some(x=>x.slug===slug)){const v=Number(e.eventMetadata?.priceToBeat);if(v>0&&Number.isFinite(v))published=v;}}}catch(_){}}
   const src=m.resolutionSource||(m.events&&m.events[0]&&m.events[0].resolutionSource)||'';
   const tw=/twap-?(\d+)s/i.exec(src+' '+(m.description||''));
   return{slug,minutes,start,end:start+minutes*60000,tokens:{UP:up,DOWN:down},source:src,
     window:tw?+tw[1]:(/data\.chain\.link/i.test(src)?0:null), /* TWAP seconds, 0 = spot stream, null = unknown */
     feeRate:m.feeSchedule&&Number.isFinite(+m.feeSchedule.rate)?+m.feeSchedule.rate:null,
-    priceToBeat:meta&&meta.priceToBeat!=null&&+meta.priceToBeat>0&&Number.isFinite(+meta.priceToBeat)?+meta.priceToBeat:null};
+    priceToBeat:published??null};
 }
 async function history(token){
   const r=await fetch(URLS.history+'?token_id='+encodeURIComponent(token)+'&interval=1d&bucket_seconds=60');
@@ -46,6 +58,14 @@ async function history(token){
   return((await r.json()).data||[]).map(p=>[+p.timestamp<1e12?p.timestamp*1000:+p.timestamp,+p.price]).filter(p=>p[1]>=0&&p[1]<=1);
 }
 
+async function coinbaseHistory(){
+  const base='https://api.exchange.coinbase.com/products/BTC-USD/';
+  const get=async path=>{const r=await fetch(base+path,{cache:'no-store'});if(!r.ok)throw Error('Coinbase history HTTP '+r.status);return r.json();};
+  const result=await Promise.allSettled([get('candles?granularity=60'),get('trades?limit=1000')]);
+  const bars=result[0].status==='fulfilled'&&Array.isArray(result[0].value)?result[0].value.filter(x=>Array.isArray(x)&&x.length>=5&&x.slice(0,5).every(Number.isFinite)).map(x=>({t:x[0]*1000,l:x[1],h:x[2],o:x[3],c:x[4],n:0})).filter(x=>x.t+60000<=Date.now()&&x.l>0&&x.h>=x.l).sort((a,b)=>a.t-b.t):[];
+  const trades=result[1].status==='fulfilled'&&Array.isArray(result[1].value)?result[1].value.map(x=>[Date.parse(x.time),+x.price]).filter(x=>Number.isFinite(x[0])&&x[1]>0&&x[0]<=Date.now()).sort((a,b)=>a[0]-b[0]):[];
+  return{bars,trades};
+}
 /* Contract books for every subscribed token. */
 class Market{
   constructor(h){this.h=h;this.tokens=new Set();this.books=new Map();this.state='idle';
@@ -111,5 +131,5 @@ class Reference{
   restart(){this.sock&&this.sock.restart();}
   close(){this.sock&&this.sock.close();}
 }
-g.PX.Feeds={Sock,Market,Reference,lookupMarket,history,URLS};
+g.PX.Feeds={Sock,Market,Reference,lookupMarket,history,coinbaseHistory,URLS};
 })(window);

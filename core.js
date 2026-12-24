@@ -28,6 +28,13 @@ C.candles=function(ticks,sec,pick){
   return out;
 };
 
+C.mergeHistory=function(bars,live,sec){
+  if(sec%60!==0)return live;
+  const step=sec*1000, m=new Map(),first=live.length?live[0].t:Infinity;
+  for(const b of bars){const t=Math.floor(b.t/step)*step;if(t+step>first)continue;
+    const a=m.get(t);if(!a)m.set(t,{...b,t});else{a.h=Math.max(a.h,b.h);a.l=Math.min(a.l,b.l);a.c=b.c;}}
+  return [...m.values(),...live].sort((a,b)=>a.t-b.t);
+};
 C.wma=function(a,n){const out=new Array(a.length).fill(NaN),d=n*(n+1)/2;
   for(let i=n-1;i<a.length;i++){let s=0;for(let j=0;j<n;j++)s+=a[i-j]*(n-j);out[i]=s/d;}return out;};
 C.hma=function(a,n){n=Math.max(2,Math.floor(n));

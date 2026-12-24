@@ -1,5 +1,5 @@
 /* Network first, cache fallback: updates arrive on next launch; the app still opens offline. Same-origin files only. */
-const NAME='polyx-v4';
+const NAME='polyx-v5';
 const FILES=['./','index.html','style.css','core.js','research.js','chart.js','draw.js','feeds.js','app.js','manifest.webmanifest','icon.png'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(NAME).then(c=>c.addAll(FILES)));self.skipWaiting();});
 self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(n=>n!==NAME).map(n=>caches.delete(n)))).then(()=>clients.claim()));});

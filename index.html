@@ -2,7 +2,7 @@
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://ws-feed.exchange.coinbase.com https://gamma-api.polymarket.com https://data-api.polymarket.com wss://ws-subscriptions-clob.polymarket.com wss://ws-live-v2.polymarket.com wss://ws-live-data.polymarket.com; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://api.exchange.coinbase.com wss://ws-feed.exchange.coinbase.com https://gamma-api.polymarket.com https://data-api.polymarket.com wss://ws-subscriptions-clob.polymarket.com wss://ws-live-v2.polymarket.com wss://ws-live-data.polymarket.com; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -14,7 +14,7 @@
 <title>POLY-X SCALPER</title>
 </head><body>
 <header>
-  <b>POLY-X</b>
+  <b>POLY-X V5</b>
   <select id="duration" aria-label="Market length"><option value="5">BTC 5m</option><option value="15">BTC 15m</option></select>
   <div class="seg" id="side"><button data-v="UP">UP</button><button data-v="DOWN">DOWN</button></div>
   <span id="countdown"></span>

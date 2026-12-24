@@ -40,8 +40,8 @@ const DB={db:null,
 /* ---------- state ---------- */
 const S={ref:{},  /* feed kind -> [[t,v]] ; TWAP and spot are never mixed */
   quotes:{},      /* slug|SIDE -> [[t,bid,ask]] ; one series per contract */
-  vol:{},history:{},markets:{},strikes:{},refState:'',refBad:true,bookState:'',marketError:'',view:null};
-let market=null,reference=null,engine=null,dirtyResearch=false;
+  vol:{},history:{},markets:{},strikes:{},refState:'',refBad:true,bookState:'',marketError:'',marketErrors:{},cbBars:[],cbTrades:[],cbHistoryState:'loading',view:null};
+let market=null,reference=null,engine=null,dirtyResearch=false,refReceived=0;
 const winStart=(m,off=0)=>C.windowStart(Date.now(),m)+off*m*60000;
 const current=(m=A.duration)=>S.markets[C.slug(m,winStart(m))];
 const refWindow=()=>{if(A.refWindow!=='auto')return+A.refWindow;const m=current();return m&&m.window!==null?m.window:60;};
@@ -59,8 +59,8 @@ function startMarketFeed(){
     quote:(token,t)=>{const k=tokenKey[token];if(!k)return;const b=market.book(token),q=C.best(b);
       if(!Number.isFinite(q.bid)||!Number.isFinite(q.ask)||q.ask<q.bid)return;
       const a=quotes(k),last=a[a.length-1];
-      if(!last||last[1]!==q.bid||last[2]!==q.ask){a.push([t,q.bid,q.ask]);DB.buf.push({t,k,b:q.bid,a:q.ask});if(a.length>C.MAX_TICKS)a.splice(0,10000);}
-      research(token,k,t);dirty();},
+      if(!last||last[1]!==q.bid||last[2]!==q.ask||t-last[0]>=1000){a.push([t,q.bid,q.ask]);DB.buf.push({t,k,b:q.bid,a:q.ask});if(a.length>C.MAX_TICKS)a.splice(0,10000);}
+      dirty();},
     trade:(token,t,p,size)=>{const k=tokenKey[token];if(!k||!(size>0))return;(S.vol[k]||(S.vol[k]=[])).push([t,size]);DB.buf.push({t,k,v:size});}
   });
 }
@@ -68,19 +68,13 @@ function startReference(){
   if(reference)reference.close();
   S.refState='connecting';S.refBad=true;const kind=refKind(),w=refWindow();
   reference=new Feeds.Reference({mode:A.refMode,window:w,creds,
-    state:(s,bad)=>{S.refState=s;S.refBad=!!bad;},
-    tick:(t,v)=>{const a=S.ref[kind]||(S.ref[kind]=[]);if(C.insertTick(a,t,v)){DB.buf.push({t,r:kind,v});S.refState='live';S.refBad=false;dirty();}}});
+    state:(s,bad)=>{S.refState=s;S.refBad=!!bad;refReceived=0;},
+    tick:(t,v)=>{if(Math.abs(Date.now()-t)>10000)return;refReceived=Date.now();S.refState='live';S.refBad=false;const a=S.ref[kind]||(S.ref[kind]=[]);if(C.insertTick(a,t,v)){DB.buf.push({t,r:kind,v});S.refState='live';S.refBad=false;dirty();}}});
   reference.kind=kind;
-}
-/* Price to beat = the reference value stamped at the window open (within 2 s), from the active feed. */
-function capture(kind){
-  const a=S.ref[kind];
-  for(const m of[5,15])for(const off of[0,-1]){const start=winStart(m,off),id=kind+'|'+m+'|'+start;if(S.strikes[id])continue;
-    const i=C.lowerBound(a,start,x=>x[0]);if(a[i]&&a[i][0]-start<2000){S.strikes[id]=a[i][1];DB.put('strikes',S.strikes);}}
 }
 function strike(minutes,off=0){
   const m=S.markets[C.slug(minutes,winStart(minutes,off))];
-  if(m&&m.priceToBeat!==null)return{v:m.priceToBeat,src:'market'};
+  if(m&&Number.isFinite(m.priceToBeat)&&m.priceToBeat>0)return{v:m.priceToBeat,src:'market'};
   
   return null;
 }
@@ -88,29 +82,29 @@ const effectiveStrike=m=>{const s=strike(m);if(s)return s.v;return m===A.duratio
 
 const looking={};
 async function ensureMarket(minutes,start){
-  const slug=C.slug(minutes,start);if(S.markets[slug]||looking[slug]>Date.now())return;
-  looking[slug]=Date.now()+8000;
-  try{const m=await Feeds.lookupMarket(minutes,start);S.markets[slug]=m;S.marketError='';
+  const slug=C.slug(minutes,start);if(looking[slug]>Date.now()||(S.markets[slug]&&(S.markets[slug].priceToBeat!==null||start+minutes*60000<Date.now())))return;
+  looking[slug]=Date.now()+(S.markets[slug]?45000:15000);
+  try{const oldMarket=S.markets[slug];const m=await Feeds.lookupMarket(minutes,start);if(oldMarket&&oldMarket.priceToBeat!==null&&m.priceToBeat===null)m.priceToBeat=oldMarket.priceToBeat;S.markets[slug]=m;delete S.marketErrors[slug];
     for(const side of['UP','DOWN'])tokenKey[m.tokens[side]]=key(m,side);
     subscribe();
-    if(A.useHistory&&start<=Date.now())for(const side of['UP','DOWN'])Feeds.history(m.tokens[side]).then(h=>{S.history[key(m,side)]=h;dirty();}).catch(()=>{});
+    if(!oldMarket&&A.useHistory&&start<=Date.now())for(const side of['UP','DOWN'])Feeds.history(m.tokens[side]).then(h=>{S.history[key(m,side)]=h;dirty();}).catch(()=>{});
     if(minutes===A.duration&&reference&&reference.kind!==refKind())startReference();
-  }catch(e){if(start<=Date.now())S.marketError=e.message;}
+  }catch(e){S.marketErrors[slug]=e.message;}
 }
 function subscribe(){ /* both lengths, both sides; the next market is pre-subscribed 20 s early */
   const ids=[];for(const m of[5,15])for(const off of[0,1]){const mk=S.markets[C.slug(m,winStart(m,off))];
     if(mk&&(off===0||mk.start-Date.now()<20000))ids.push(mk.tokens.UP,mk.tokens.DOWN);}
-  if(ids.length&&ids.join()!==[...market.tokens].join())market.set(ids);
+  if(ids.join()!==[...market.tokens].join())market.set(ids);
 }
 
 /* ---------- research ---------- */
 function research(token,k,t){
   if(!engine)return;const m=Object.values(S.markets).find(m=>k.startsWith(m.slug+'|'));if(!m||t<m.start||t>=m.end)return;
   const side=k.split('|')[1],other=S.markets[C.slug(m.minutes===5?15:5,winStart(m.minutes===5?15:5))];
-  const ref=refSeries(),refOk=ref.length&&t-ref[ref.length-1][0]<10000,connected=S.bookState==='connected';
+  const ref=refSeries(),refOk=ref.length&&Math.abs(t-ref[ref.length-1][0])<10000&&t-refReceived<10000&&refReceived>0,connected=S.bookState==='connected',book=market.book(token),bookOk=book.ready&&t-book.t<=10000;
   const o=other&&quotes(key(other,side)),ol=o&&o[o.length-1];
-  engine.step({t,key:k,slug:m.slug,minutes:m.minutes,side,end:m.end,ticks:quotes(k),book:market.book(token),ref,strike:strike(m.minutes)?.v??NaN,
-    otherMid:ol?(ol[1]+ol[2])/2:NaN,quality:{ok:!!(connected&&refOk&&!S.refBad)}});
+  engine.step({t,key:k,slug:m.slug,minutes:m.minutes,side,end:m.end,ticks:quotes(k),book,ref,strike:strike(m.minutes)?.v??NaN,feeRate:m.feeRate??A.feeRate,
+    otherMid:ol&&t-ol[0]<10000?(ol[1]+ol[2])/2:NaN,quality:{ok:!!(connected&&bookOk&&refOk&&!S.refBad)}});
 }
 /* open positions must be managed even when a book is quiet */
 function tickResearch(){
@@ -120,7 +114,7 @@ function tickResearch(){
     engine.leadlag(refSeries(),quotes(key(m,side)).slice(-4000),side,'BTC→'+m.minutes+'m '+side);}
   engine.expire(now);
 }
-const saveResearch=()=>{if(engine){DB.put('researchCoinbase',engine.s);dirtyResearch=false;}};
+const saveResearch=()=>{if(engine){DB.put('researchCoinbaseV5',engine.s);dirtyResearch=false;}};
 
 /* ---------- charts ---------- */
 const charts=[],draws=[];let activeDraw=null;
@@ -130,11 +124,11 @@ const cache=[{},{}];
 function candlesFor(i,a,tf,f,tag){const l=a[a.length-1],k=[tag,tf,a.length,l&&l.join()].join('|'),c=cache[i];if(c.k!==k){c.k=k;c.v=C.candles(a,tf,f);}return c.v;}
 function series(i){
   const st=cfg.chart[i];
-  if(i===0){const a=refSeries();return{candles:candlesFor(0,a,st.tf,undefined,refKind()),minPad:2,volume:null,
+  if(i===0){const live=refSeries(),first=live.length?live[0][0]:Infinity,a=S.cbTrades.filter(x=>x[0]<first).concat(live);return{candles:C.mergeHistory(S.cbBars,candlesFor(0,a,st.tf,undefined,refKind()),st.tf),minPad:2,volume:null,
     empty:S.refBad?'No reference data — '+S.refState:'Waiting for Coinbase trades'};}
   const k=contractKey(),a=quotes(k),f=A.src==='bid'?x=>x[1]:A.src==='ask'?x=>x[2]:x=>(x[1]+x[2])/2,candles=candlesFor(1,a,st.tf,f,k+A.src);
   const first=candles.length?candles[0].t:Infinity;
-  return{candles,minPad:.01,volume:S.vol[k]||null,line:(S.history[k]||[]).filter(p=>p[0]<first),empty:S.marketError||'Waiting for the order book'};
+  return{candles,minPad:.01,volume:S.vol[k]||null,line:(S.history[k]||[]).filter(p=>p[0]<first),empty:(current()?null:S.marketErrors[C.slug(A.duration,winStart(A.duration))])||'Waiting for the order book'};
 }
 function overlay(i,x,chart){
   if(i===0){
@@ -215,22 +209,18 @@ function openSettings(i){
   if(i===undefined){
     const past=Object.keys(S.quotes).sort().reverse();
     drawer('Settings',`<h3>Data</h3>
-    ${row('BTC chart source','Coinbase spot trades')}
+    ${row('BTC chart source','Coinbase spot trades; minute OHLC + recent trades')}
     
     ${row('Manual strike (selected market)',num('app.manual',A.manual))}
     ${row('Official price history',chk('app.useHistory',A.useHistory))}
     ${row('Contract chart shows',sel('view',S.view||'',[['','Live market'],...past.map(k=>[esc(k),esc(k.replace('btc-updown-',''))])]))}
-    <h3>PolyBolt keys (stored only on this iPad)</h3>
-    <p class="note">Polymarket CLOB API key, secret and passphrase plus a Chainlink API key. They are sent only to Polymarket. Never enter a wallet private key or seed phrase: this app never needs one. Anyone who can open this iPad's browser storage can read these.</p>
-    ${['apiKey:API key','secret:Secret','passphrase:Passphrase','chainlink:Chainlink API key'].map(s=>{const[k,l]=s.split(':');return row(l,`<input type="password" autocomplete="off" data-c="${k}" value="${esc(creds[k]||'')}">`);}).join('')}
-    ${row('',`<button id="forget">Erase keys</button>`)}
     <h3>Paper execution</h3>
     ${row('Shares per paper trade',num('app.shares',A.shares,1))}
     ${row('Taker fee rate',num('app.feeRate',A.feeRate,.001))}
     ${row('Order delay (ms)',num('app.latency',A.latency,50))}
     ${row('Extra slippage per share (0.01 = 1¢)',num('app.slip',A.slip,.001))}
     <p class="note">Fee = shares × rate × price × (1 − price). The market's own rate is used when it publishes one.</p>`);
-    $('forget').onclick=()=>{creds={};localStorage.removeItem('px3creds');openSettings();startReference();};
+
   }else{
     const s=cfg.chart[i],p='chart.'+i+'.';
     drawer((i?'Contract':'BTC')+' chart',`<h3>Candles</h3>
@@ -254,7 +244,7 @@ $('dbody').addEventListener('change',e=>{
   if(k==='app.refMode'||k==='app.refWindow')startReference();
   applyOptions();charts.forEach(c=>c.request());
 });
-function applyOptions(){if(engine)Object.assign(engine.o,{shares:A.shares,latency:A.latency,slip:A.slip,feeRate:(current()&&current().feeRate!=null)?current().feeRate:A.feeRate});}
+function applyOptions(){if(engine)Object.assign(engine.o,{shares:A.shares,latency:A.latency,slip:A.slip,feeRate:A.feeRate});}
 
 /* ---------- report ---------- */
 const c2=v=>Number.isFinite(v)?(v<0?'−$':'$')+Math.abs(v).toFixed(2):'–';
@@ -264,29 +254,30 @@ function report(){
   const rows=Object.entries(by).map(([k,v])=>[k,C.stats(v)]).sort((a,b)=>b[1].meanPerWindow-a[1].meanPerWindow);
   const table=list=>`<table><tr><th>Strategy</th><th>Trades</th><th>Win</th><th>Gross</th><th>Net</th><th>Max DD</th></tr>${list.map(([k,x])=>`<tr><td>${esc(k)}</td><td>${x.n}</td><td>${pct(x.winRate)}</td><td>${c2(x.gross)}</td><td>${c2(x.net)}</td><td>${c2(x.maxDD)}</td></tr>`).join('')||'<tr><td colspan="6">No completed paper trades</td></tr>'}</table>`;
   const ai=C.stats(engine.evalTrades()),every=C.stats(by['baseline:every-entry']||[]);
-  const rules=rows.filter(r=>!r[0].startsWith('hull-')),hulls=rows.filter(r=>r[0].startsWith('hull-'));
-  const study=['hull-reversal:','hull-cross:'].map(pre=>{const h=engine.hullStudy(pre),name=pre.slice(0,-1);
+  const isStudy=k=>/^(hull-|btc-)/.test(k);const rules=rows.filter(r=>!isStudy(r[0])),hulls=rows.filter(r=>isStudy(r[0]));
+  const study=['hull-reversal:','hull-cross:','btc-hull-cross:','btc-ema-cross:','btc-rsi-turn:','btc-macd-cross:','btc-band-reentry:'].map(pre=>{const h=engine.hullStudy(pre),name=pre.slice(0,-1);
     return h.best?`<p>${name}: chosen on earlier markets <b>${esc(h.best.k)}</b> (${c2(h.best.train.meanPerWindow)} per market). Later unseen markets: <b>${c2(h.best.test.meanPerWindow)}</b> per market over ${h.best.test.windows}.</p>`:`<p class="note">${name}: needs more markets (${h.windows} recorded, at least 20 with enough trades).</p>`;}).join('');
   const ll=Object.keys(s.leadlag).map(k=>{const r=engine.leadlagResult(k);return r?`<p>${esc(k)}: strongest at ${r.lag>0?'contract trails reference by '+r.lag+' s':r.lag<0?'contract leads by '+(-r.lag)+' s':'same second'} (correlation ${r.r.toFixed(2)}, ${r.n} seconds)</p>`:'';}).join('')||'<p class="note">Needs at least 5 minutes of both feeds.</p>';
   const age=a=>a&&a.length?((Date.now()-a[a.length-1][0])/1000).toFixed(0)+' s ago':'never';
   const legacy=ls.get('pxresearch',[]);
-  drawer('Research',`<p><b>${esc(engine.phase())}</b></p><p class="note">Paper only. No orders can be placed. Small samples prove nothing; a positive past result can still lose.</p>
+  drawer('Research',`<p id="learningLive"><b>${esc(engine.phase())}</b></p><p class="note">Paper only. No orders can be placed. Small samples prove nothing; a positive past result can still lose.</p>
   <h3>Model predictions (made before the outcome)</h3>
   ${row('Total',p.n)}${row('Correct / incorrect',p.correct+' / '+(p.n-p.correct))}${row('Accuracy',pct(p.correct/p.n))}${row('Accuracy of always saying "no profit"',pct(1-p.pos/p.n))}${row('Brier score (lower is better)',p.n?(p.brier/p.n).toFixed(4):'–')}
   <h3>AI paper trades (frozen model, unseen data)</h3>${row('Trades / market windows',ai.n+' / '+ai.windows)}${row('Gross profit',c2(ai.gross))}${row('Fees',c2(ai.fees))}${row('Net profit',c2(ai.net))}${row('Maximum drawdown',c2(ai.maxDD))}${row('Entry-anytime baseline, net per market',c2(every.meanPerWindow))}${row('AI, net per market',ai.windows?c2(ai.meanPerWindow):'–')}
-  <h3>Learning progress</h3>${R.CONFIGS.map(c=>{const m=s.models[c.id],v=C.stats(s.val[c.id]);return row(esc(c.id),`<span>${m.windows} markets · ${m.n} labels · validation ${v.n?c2(v.meanPerWindow)+'/market over '+v.windows:'–'}</span>`);}).join('')}
+  <h3>Learning progress</h3><p class="note">Scalping learns from live quotes and Coinbase returns without requiring a strike. Missing Polymarket strikes are never estimated. Training groups are non-overlapping 15-minute blocks.</p>${R.CONFIGS.map(c=>{const m=s.models[c.id],v=C.stats(s.val[c.id]);return row(esc(c.id),`<span>${m.windows} time blocks · ${m.n} labels · validation ${v.n?c2(v.meanPerWindow)+'/market over '+v.windows:'–'}</span>`);}).join('')}
   ${s.versions.map(v=>row('Model v'+v.version+(v.retired?' (retired)':''),`<span>${esc(v.config)}, frozen ${new Date(v.at).toLocaleString()}</span>`)).join('')}
   <h3>Best and worst</h3>${rows.length?row('Best',`<span>${esc(rows[0][0])} ${c2(rows[0][1].meanPerWindow)}/market (${rows[0][1].windows})</span>`)+row('Worst',`<span>${esc(rows[rows.length-1][0])} ${c2(rows[rows.length-1][1].meanPerWindow)}/market</span>`):'<p class="note">No trades yet.</p>'}
   <h3>Fixed rules (not AI) and baseline</h3>${table(rules)}
   <h3>Candle length × Hull period</h3>${study}<details><summary>All ${hulls.length} Hull results</summary>${table(hulls)}</details>
   <h3>Lead / lag</h3>${ll}
-  <h3>Data quality</h3>${row('Reference feed',esc(S.refState))}${row('Last reference price',age(refSeries()))}${row('Order book',esc(S.bookState))}${row('Voided positions (data lost)',s.aborted.length)}${row('If voided were total losses',c2(s.aborted.reduce((a,x)=>a+x.worst,0)))}
+  <h3>Data quality</h3><p>${esc(S.cbHistoryState)} · 5m: ${current(5)?'found':'waiting'} · 15m: ${current(15)?'found':'waiting'} </p>${row('Reference feed',esc(S.refState))}${row('Last reference price',age(refSeries()))}${row('Order book',esc(S.bookState))}${row('Voided positions (data lost)',s.aborted.length)}${row('If voided were total losses',c2(s.aborted.reduce((a,x)=>a+x.worst,0)))}
   ${legacy.length?`<p class="note">${legacy.length} V2 observations are kept and exported, but not mixed in (they ignored depth and used a flat fee).</p>`:''}
-  <h3>Export</h3><button id="exJson">All research (JSON)</button> <button id="exCsv">Paper trades (CSV)</button> <button id="reset">Reset learning</button>`);
+  <h3>Export</h3><button id="exJson">All research (JSON)</button> <button id="exCsv">Paper trades (CSV)</button> <button id="exOld">Export pre-V5 research</button> <button id="reset">Reset learning</button>`);
+  $('exOld').onclick=async()=>download('poly-x-pre-v5-research.json',JSON.stringify({coinbaseV4:await DB.get('researchCoinbase'),chainlinkV3:await DB.get('research'),v2:legacy},null,2),'application/json');
   $('exJson').onclick=()=>download('poly-x-research.json',JSON.stringify({exported:new Date().toISOString(),research:engine.s,v2:legacy,strikes:S.strikes,drawings,settings:cfg}),'application/json');
   $('exCsv').onclick=()=>{const h=['t','entryT','strategy','slug','side','minutes','entry','exit','hold','why','shares','gross','fees','net'];
     download('poly-x-trades.csv',[h.join(),...s.trades.map(t=>h.map(k=>t[k]).join())].join('\n'),'text/csv');};
-  $('reset').onclick=()=>ask('Type RESET to erase all learned models and paper trades','',v=>{if(v==='RESET'){engine.s=R.freshState();engine.open=[];saveResearch();report();}});
+  $('reset').onclick=()=>ask('Type RESET to erase all learned models and paper trades','',v=>{if(v==='RESET'){engine.s=R.freshState();engine.open=[];engine.mem={};engine.signals={};saveResearch();report();}});
 }
 function download(name,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),5000);}
 
@@ -295,22 +286,23 @@ function status(el,text,bad){el.textContent=text;el.classList.toggle('bad',bad);
 function second(){
   const now=Date.now();
   for(const m of[5,15]){ensureMarket(m,winStart(m,-1));ensureMarket(m,winStart(m));if(winStart(m,1)-now<60000)ensureMarket(m,winStart(m,1));}
-  subscribe();applyOptions();
+  subscribe();applyOptions();S.marketError=current()?'':S.marketErrors[C.slug(A.duration,winStart(A.duration))]||'';
   if(reference&&reference.kind!==refKind())startReference();
-  const m=current(),ref=refSeries(),last=ref[ref.length-1],stale=!last||now-last[0]>10000;
+  const m=current(),ref=refSeries(),last=ref[ref.length-1],stale=!last||now-last[0]>10000||!refReceived||now-refReceived>10000;
   if(!noteT||now-noteT>6000){const k=refWindow()?refWindow()+'s TWAP':'spot';
     status($('st0'),stale||S.refBad?(last&&stale?'STALE '+Math.round((now-last[0])/1000)+'s · ':'')+S.refState:`Coinbase spot · ${fmt[0](last[1])}`,stale||S.refBad);}
   const q=quotes(contractKey()),l=q[q.length-1],down=S.bookState!=='connected';
-  status($('st1'),S.view?'RECORDED, not live':down?'book '+S.bookState:S.marketError||(l?'live':'waiting'),!S.view&&(down||!!S.marketError));
-  $('bothQuotes').textContent=m?['UP','DOWN'].map(side=>{const b=market.book(m.tokens[side]),q=C.best(b);return side+' '+(b.ready&&!down&&Number.isFinite(q.bid)?fmt[1](q.bid)+' / '+fmt[1](q.ask):'—');}).join(' · '):'Waiting for market';
-  $('quote').textContent=l?`Bid ${fmt[1](l[1])} · Ask ${fmt[1](l[2])}`:'';
+  const cb=m&&market.book(m.tokens[A.side]),bookFresh=cb&&cb.ready&&now-cb.t<10000&&!down;
+  status($('st1'),S.view?'RECORDED, not live':!m?(S.marketErrors[C.slug(A.duration,winStart(A.duration))]||'Finding '+A.duration+'m'):down?'book '+S.bookState:bookFresh?'live':'waiting for fresh book',!S.view&&!bookFresh);
+  $('bothQuotes').textContent=m?['UP','DOWN'].map(side=>{const b=market.book(m.tokens[side]),q=C.best(b);return side+' '+(b.ready&&!down&&now-b.t<10000&&Number.isFinite(q.bid)&&Number.isFinite(q.ask)?fmt[1](q.bid)+' / '+fmt[1](q.ask):'—');}).join(' · '):'Waiting for market';
+  $('quote').textContent=l&&(S.view||bookFresh)?`Bid ${fmt[1](l[1])} · Ask ${fmt[1](l[2])}`:'';
   $('ctitle').textContent=(S.view?S.view.split('|')[1]+' '+S.view.split('|')[0].replace('btc-updown-',''):A.side+' '+A.duration+'m')+' contract';
   const left=Math.max(0,Math.ceil((winStart(A.duration,1)-now)/1000));$('countdown').textContent=Math.floor(left/60)+':'+String(left%60).padStart(2,'0');
   $('strikes').textContent=[5,15].map(n=>{const a=strike(n),b=strike(n,-1);return`${n}m ${a?fmt[0](a.v):'–'} (prev ${b?fmt[0](b.v):'–'})`;}).join('  ');
-  const g=m&&engine&&engine.signals[key(m,A.side)],fresh=g&&now-g.t<6000&&!stale&&!down,el=$('signal');
-  el.textContent=!fresh?'NO TRADE'+(stale||down?' · data missing':!Number.isFinite(effectiveStrike(A.duration))?' · no strike yet':''):g.state==='SCALP NOW'?`SCALP NOW · +${(g.ev*100).toFixed(1)}¢ est · target ${g.exit.target*100}¢ stop ${g.exit.stop*100}¢ (paper)`:g.state;
+  const g=m&&engine&&engine.signals[key(m,A.side)],fresh=g&&now-g.t<6000&&!stale&&!S.refBad&&bookFresh,el=$('signal');
+  el.textContent=!fresh?'NO TRADE'+(stale||!bookFresh?' · data warming':' · learning'):g.state==='SCALP NOW'?`SCALP NOW · +${(g.ev*100).toFixed(1)}¢ est · target ${g.exit.target*100}¢ stop ${g.exit.stop*100}¢ (paper)`:g.state;
   el.className='sig'+(fresh&&g.state==='SCALP NOW'?' go':fresh&&g.state==='WAIT'?' wait':'');
-  tickResearch();DB.flush();
+  tickResearch();if(!$('drawer').hidden&&$('dtitle').textContent==='Research'){const el=$('learningLive');if(el)el.textContent=engine.phase()+' · '+engine.s.pred.n+' resolved predictions · '+engine.open.length+' active paper experiments';}DB.flush();
   charts.forEach(c=>c.request());
 }
 
@@ -318,7 +310,7 @@ async function init(){
   await DB.open();
   if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(()=>{});
   S.strikes=await DB.get('strikes')||{};
-  const rs=await DB.get('researchCoinbase');engine=new R.Engine(rs&&rs.version===2?rs:null);
+  const rs=await DB.get('researchCoinbaseV5');engine=new R.Engine(rs&&rs.version===3?rs:null);
   engine.onChange=()=>{dirtyResearch=true;};
   DB.prune(Date.now()-3*86400000);
   for(const x of await DB.since(Date.now()-24*3600000)){
@@ -333,7 +325,7 @@ async function init(){
   $('src').onchange=()=>{A.src=$('src').value;saveCfg();charts[1].request();};
   $('sync').onclick=()=>{A.sync=!A.sync;saveCfg();$('sync').classList.toggle('on',A.sync);if(A.sync)charts[0].changed();};
   $('openSettings').onclick=()=>openSettings();$('openReport').onclick=report;$('closeDrawer').onclick=()=>{$('drawer').hidden=true;};
-  startMarketFeed();startReference();second();setInterval(second,1000);
+  startMarketFeed();startReference();Feeds.coinbaseHistory().then(h=>{S.cbBars=h.bars;S.cbTrades=h.trades;S.cbHistoryState=h.bars.length+' one-minute bars / '+h.trades.length+' actual recent trades';dirty();}).catch(()=>{S.cbHistoryState='unavailable; live collection continues';});second();setInterval(second,1000);
   setInterval(()=>{if(dirtyResearch||engine.s.pred.n)saveResearch();},60000);
   let lock=null;const wake=async()=>{try{lock=await navigator.wakeLock.request('screen');}catch(_){}};wake();
   const resume=()=>{market.restart();reference.restart();wake();};
